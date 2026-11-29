@@ -95,6 +95,9 @@ namespace JavaLanguageSupport.ProjectSystem.PackageManager
         private string removalVerifiedProject;
         // JPM-S2D35-CRASH-RECOVERY-20261125: automatic read-only detection, opt-in verified recovery.
         private readonly Button crashRecoveryButton = CreateButton("Recupera interrotto");
+        // JPM-S2D43A-ORPHAN-UI-20261129
+        private readonly Button orphanAuditButton = CreateButton("Analizza JAR orfani");
+        private bool orphanAuditRunning;
         private readonly Button crashScanButton = CreateButton("Verifica recovery");
         private int crashScanRevision;
         private JavaPlainResolutionCrashRecovery.Report crashReport;
@@ -293,6 +296,10 @@ namespace JavaLanguageSupport.ProjectSystem.PackageManager
                 "il .javaproj non e cambiato. Nessuna modifica su disco.";
             resultButtons.Children.Add(crashScanButton);
             resultButtons.Children.Add(crashRecoveryButton);
+            orphanAuditButton.Margin = new Thickness(8, 0, 0, 0);
+            orphanAuditButton.ToolTip = "Inventario SOLA LETTURA: file JAR fisici in lib/java-packages, " +
+                "riferimenti .javaproj e .classpath nel checkout. Non cancella nulla.";
+            resultButtons.Children.Add(orphanAuditButton);
             resultArea.Children.Add(resultButtons);
             Grid.SetRow(previewFrame, 1);
             resultArea.Children.Add(previewFrame);
@@ -358,6 +365,7 @@ namespace JavaLanguageSupport.ProjectSystem.PackageManager
             updateCommitButton.Click += (s, e) => { _ = CommitUpdateAsync(); };
             removalPreviewButton.Click += (s, e) => { _ = VerifyRemovalPreviewAsync(); };
             removalCommitButton.Click += (s, e) => { _ = CommitRemovalAsync(); };
+            orphanAuditButton.Click += (s, e) => { _ = RunOrphanAuditAsync(); };
             crashRecoveryButton.Click += (s, e) => { _ = RecoverCrashAsync(); };
             crashScanButton.Click += (s, e) => {
                 if (validPlain && !string.IsNullOrWhiteSpace(projectFile))
@@ -779,8 +787,49 @@ namespace JavaLanguageSupport.ProjectSystem.PackageManager
             crashRecoveryButton.IsEnabled = validPlain && requiresRecovery &&
                 !crashRecoveryRunning && !commitRunning &&
                 !mavenPlanRunning && !prepareRunning && !stageRunning;
+            orphanAuditButton.IsEnabled = validPlain && !orphanAuditRunning &&
+                !commitRunning && !mavenPlanRunning && !prepareRunning && !stageRunning &&
+                !crashRecoveryRunning;
             crashScanButton.IsEnabled = validPlain && !crashRecoveryRunning &&
                 !commitRunning && !mavenPlanRunning && !prepareRunning && !stageRunning;
+        }
+
+        // JPM-S2D43A-ORPHAN-READONLY-20261129: no filesystem mutation in audit.
+        private async Task RunOrphanAuditAsync()
+        {
+            if (!orphanAuditButton.IsEnabled || string.IsNullOrWhiteSpace(projectFile)) return;
+            string selected = projectFile;
+            int stamp = Volatile.Read(ref generation);
+            orphanAuditRunning = true;
+            note.Text = "Analisi JAR orfani: controllo riferimenti nel checkout (sola lettura)...";
+            RefreshActions();
+            try
+            {
+                var result = await Task.Run(() => JavaPlainOrphanJarAudit.Inspect(selected));
+                if (stamp != Volatile.Read(ref generation) ||
+                    !string.Equals(selected, projectFile, StringComparison.OrdinalIgnoreCase)) return;
+                ShowClasspathComparison(false);
+                preview.Text = result.Details;
+                previewScroller.ScrollToTop();
+                note.Text = result.Complete ?
+                    "Inventario completato: " + result.PotentialOrphans +
+                    " JAR potenzialmente orfani. Nessuna eliminazione consentita." :
+                    "Inventario incompleto: presenza di riferimenti incerti; nessuna eliminazione consentita.";
+                if (result.Complete)
+                    JavaJpmProjectLogger.Info(selected, JavaPlainOrphanJarAudit.Version, result.Details);
+                else
+                    JavaJpmProjectLogger.Warning(selected, JavaPlainOrphanJarAudit.Version, result.Details);
+            }
+            catch (Exception ex)
+            {
+                if (stamp == Volatile.Read(ref generation) &&
+                    string.Equals(selected, projectFile, StringComparison.OrdinalIgnoreCase))
+                {
+                    note.Text = "Inventario non riuscito; nessuna modifica. Vedere Output JPM.";
+                    JavaJpmProjectLogger.Error(selected, JavaPlainOrphanJarAudit.Version, ex);
+                }
+            }
+            finally { orphanAuditRunning = false; RefreshActions(); }
         }
 
         private void CancelMavenPlan()
