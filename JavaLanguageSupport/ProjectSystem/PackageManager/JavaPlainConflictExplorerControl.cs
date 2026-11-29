@@ -279,10 +279,10 @@ namespace JavaLanguageSupport.ProjectSystem.PackageManager
                 "La vecchia versione del JAR resta intatta.";
             resultButtons.Children.Add(updateCommitButton);
             removalPreviewButton.Margin = new Thickness(8, 0, 0, 0);
-            removalPreviewButton.ToolTip = "Verifica SHA-256: 1 rimozione con commit; 2+ rimozioni solo anteprima sicura (S2D.4.2.2-A).";
+            removalPreviewButton.ToolTip = "Verifica rimozione con SHA-256: 1 riferimento con S2D421 oppure 2+ coordinate con transazione S2D422B.";
             resultButtons.Children.Add(removalPreviewButton);
             removalCommitButton.Margin = new Thickness(8, 0, 0, 0);
-            removalCommitButton.ToolTip = "Conferma e rimuove SOLO il riferimento dal .javaproj; " +
+            removalCommitButton.ToolTip = "Conferma e rimuove SOLO i riferimenti dal .javaproj; " +
                 "il JAR rimane sul disco e il Crash Recovery puo ripristinare il riferimento.";
             resultButtons.Children.Add(removalCommitButton);
             crashRecoveryButton.Margin = new Thickness(8, 0, 0, 0);
@@ -758,8 +758,10 @@ namespace JavaLanguageSupport.ProjectSystem.PackageManager
                 !crashRecoveryRunning && (crashReport == null || crashReport.PendingCount == 0);
             // JPM-S2D422A-MULTI-REMOVAL-COMMIT-OFF-20261126:
             // Never enable the S2D.4.2.1 single-JAR journal for 2+ removals.
+            // JPM-S2D422B-MULTI-REMOVAL-COMMIT-GATE-20261129
+            // Single removal keeps S2D421, >=2 uses the separate B engine.
             removalCommitButton.IsEnabled = removalPreviewButton.IsEnabled &&
-                lastMavenPlan.Removed == 1 &&
+                lastMavenPlan.Removed >= 1 &&
                 ReferenceEquals(removalVerifiedPlan, lastMavenPlan) &&
                 ReferenceEquals(removalVerifiedValidation, preparedValidation) &&
                 ReferenceEquals(removalVerifiedStage, stagedJars) &&
@@ -1137,9 +1139,15 @@ namespace JavaLanguageSupport.ProjectSystem.PackageManager
                     preview.Text = multi.Details + "\n\n" + plan.ComparisonDetails;
                     ShowClasspathComparison(false);
                     previewScroller.ScrollToTop();
-                    note.Text = "Anteprima multipla verificata (sola lettura). Commit multiplo NON abilitato.";
+                    note.Text = "Anteprima multipla verificata. Confermare Applica rimozione per il commit atomico.";
                     JavaJpmProjectLogger.Info(selected,
                         JavaPlainResolutionMultiRemovalPreview.Version, multi.Details);
+                    // B: the very same plan, preflight and staged hashes must be
+                    // confirmed before enabling Apply in the UI.
+                    removalVerifiedPlan = plan;
+                    removalVerifiedValidation = prior;
+                    removalVerifiedStage = stage;
+                    removalVerifiedProject = selected;
                     return;
                 }
                 var report = await Task.Run(() =>
@@ -1171,9 +1179,89 @@ namespace JavaLanguageSupport.ProjectSystem.PackageManager
             finally { removalPreviewRunning = false; RefreshActions(); }
         }
 
+        // JPM-S2D422B-MULTI-REMOVAL-UI-20261129: separate multi-JAR engine.
+        // S2D4.2.1 is never called for >=2 removed Maven coordinates.
+        private async Task CommitMultiRemovalAsync()
+        {
+            if (!removalCommitButton.IsEnabled || commitRunning ||
+                lastMavenPlan == null || lastMavenPlan.Removed < 2) return;
+            string selected = projectFile;
+            int stamp = Volatile.Read(ref generation);
+            var plan = lastMavenPlan;
+            var prior = preparedValidation;
+            var stage = stagedJars;
+            JavaPlainResolutionMultiRemovalCommit.Candidate candidate;
+            try
+            {
+                candidate = JavaPlainResolutionMultiRemovalCommit.Inspect(selected, plan, prior, stage);
+            }
+            catch (Exception ex)
+            {
+                JavaJpmProjectLogger.Error(selected, JavaPlainResolutionMultiRemovalCommit.Version, ex);
+                note.Text = "Rimozione multipla non sicura: file invariati.";
+                return;
+            }
+            var choice = MessageBox.Show(candidate.Details +
+                "\n\nConfermi la rimozione ATOMICA di " + candidate.Entries.Count +
+                " riferimenti da " + candidate.Coordinates + " coordinate Maven? " +
+                "I JAR fisici e manuali rimarranno sul disco.",
+                "Java Package Manager - Commit multiplo transazionale",
+                MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
+            if (choice != MessageBoxResult.Yes) return;
+            if (stamp != Volatile.Read(ref generation) ||
+                !string.Equals(selected, projectFile, StringComparison.OrdinalIgnoreCase) ||
+                !ReferenceEquals(plan, lastMavenPlan) ||
+                !ReferenceEquals(prior, preparedValidation) ||
+                !ReferenceEquals(stage, stagedJars) ||
+                !ReferenceEquals(removalVerifiedPlan, plan) ||
+                !ReferenceEquals(removalVerifiedValidation, prior) ||
+                !ReferenceEquals(removalVerifiedStage, stage) ||
+                !string.Equals(removalVerifiedProject, selected,
+                    StringComparison.OrdinalIgnoreCase)) return;
+            commitRunning = true;
+            stagedJars = null;
+            removalVerifiedPlan = null;
+            removalVerifiedValidation = null;
+            removalVerifiedStage = null;
+            removalVerifiedProject = null;
+            note.Text = "Commit multiplo: ricontrollo SHA-256, backup e journal...";
+            RefreshActions();
+            try
+            {
+                var result = await JavaPlainResolutionMultiRemovalCommit.ApplyAsync(
+                    selected, plan, prior, stage);
+                JavaJpmProjectLogger.Info(selected,
+                    JavaPlainResolutionMultiRemovalCommit.Version, result.Details);
+                JavaPlainResolutionJarStaging.Discard(stage.StageDirectory);
+                if (stamp == Volatile.Read(ref generation) &&
+                    string.Equals(selected, projectFile, StringComparison.OrdinalIgnoreCase))
+                {
+                    Reload();
+                    note.Text = "Commit multiplo completato. Analizza con Maven: attese 0 differenze.";
+                }
+            }
+            catch (Exception ex)
+            {
+                JavaJpmProjectLogger.Error(selected,
+                    JavaPlainResolutionMultiRemovalCommit.Version, ex);
+                if (stamp == Volatile.Read(ref generation) &&
+                    string.Equals(selected, projectFile, StringComparison.OrdinalIgnoreCase))
+                {
+                    Reload(); // Re-scan pending B journal, including simulated crash.
+                    note.Text = "Commit multiplo interrotto: controllare journal/rollback e Recupera interrotto.";
+                }
+            }
+            finally { commitRunning = false; RefreshActions(); }
+        }
+
         private async Task CommitRemovalAsync()
         {
             if (!removalCommitButton.IsEnabled || commitRunning) return;
+            if (lastMavenPlan != null && lastMavenPlan.Removed > 1)
+            {
+                await CommitMultiRemovalAsync();
+                return;
+            }
             string selected = projectFile;
             int stamp = Volatile.Read(ref generation);
             var plan = lastMavenPlan;

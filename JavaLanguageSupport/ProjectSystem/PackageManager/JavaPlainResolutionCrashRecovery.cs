@@ -125,6 +125,18 @@ namespace JavaLanguageSupport.ProjectSystem.PackageManager
                         };
                     }
                     // JPM-S2D421-REMOVAL-TRANSACTION-20261126: separate unlink-only journal.
+                    // JPM-S2D422B-MULTI-REMOVAL-RECOVERY-20261129:
+                    // Journal B is independent of the single-removal S2D421 format.
+                    if (updateHeader != null && updateHeader.StartsWith(
+                        JavaPlainResolutionMultiRemovalCommit.Version + " | ", StringComparison.Ordinal))
+                    {
+                        var multi = JavaPlainResolutionMultiRemovalCommit.InspectInterrupted(
+                            project, directoryToRecover);
+                        if (!multi.CanRecover)
+                            return Blocked(1, directoryToRecover, multi.Details);
+                        return new Report { PendingCount = 1, CanRecover = true,
+                            TransactionDirectory = directoryToRecover, Details = multi.Details };
+                    }
                     if (updateHeader != null && updateHeader.StartsWith(
                         JavaPlainResolutionRemovalCommit.Version + " | ", StringComparison.Ordinal))
                     {
@@ -226,6 +238,20 @@ namespace JavaLanguageSupport.ProjectSystem.PackageManager
                         return recovered;
                     }
                     // JPM-S2D421-REMOVAL-TRANSACTION-20261126: same mutex as S2D3.3.
+                    // JPM-S2D422B-MULTI-REMOVAL-RECOVERY-DISPATCH-20261129
+                    if (selectedHeader != null && selectedHeader.StartsWith(
+                        JavaPlainResolutionMultiRemovalCommit.Version + " | ", StringComparison.Ordinal))
+                    {
+                        string restored = JavaPlainResolutionMultiRemovalCommit.RecoverInterruptedUnderLock(
+                            project, report.TransactionDirectory);
+                        try
+                        {
+                            JavaDependencyLanguageSync.RefreshPlainProjectNow(project);
+                            JavaDependencyLanguageSync.RefreshAll();
+                        }
+                        catch (Exception ex) { restored += "\nAVVISO JDT LS: " + ex.Message; }
+                        return restored;
+                    }
                     if (selectedHeader != null && selectedHeader.StartsWith(
                         JavaPlainResolutionRemovalCommit.Version + " | ", StringComparison.Ordinal))
                     {

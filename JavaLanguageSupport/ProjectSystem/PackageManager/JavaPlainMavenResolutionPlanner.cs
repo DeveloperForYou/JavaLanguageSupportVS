@@ -470,8 +470,10 @@ try {
             var deviations = from.Where(kv =>
                 !present.TryGetValue(kv.Key.Replace(':', '.'), out string installed) ||
                 !string.Equals(installed, kv.Value, StringComparison.OrdinalIgnoreCase)).ToList();
-            lines.AppendLine("Differenze rispetto ai JAR Plain attuali: " + deviations.Count +
-                " (Maven media le versioni tra tutte le radici dirette).");
+            // JPM-S2D422B-MAVEN-DIFF-LABEL-20261129: deviations is one-sided.
+            // Excess/orphan Plain jars appear ONLY in the full S2D.2 comparison.
+            lines.AppendLine("Voci Maven mancanti o con versione diversa in Plain: " + deviations.Count +
+                " (non include JAR Plain eccedenti: vedere confronto completo S2D.2).");
             foreach (var item in deviations.Take(18))
             {
                 present.TryGetValue(item.Key.Replace(':', '.'), out string installed);

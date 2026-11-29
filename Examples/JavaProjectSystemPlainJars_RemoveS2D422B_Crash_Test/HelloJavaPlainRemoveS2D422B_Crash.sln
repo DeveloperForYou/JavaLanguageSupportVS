@@ -1,0 +1,18 @@
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 18
+VisualStudioVersion = 18.0.0.0
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{286CDCBD-76DF-41EA-B49B-6407943CD24B}") = "HelloJavaPlainRemoveS2D422B_Crash", "HelloJavaPlainRemoveS2D422B_Crash.javaproj", "{44239161-1174-414E-AA8E-F351835792B5}"
+EndProject
+Global
+    GlobalSection(SolutionConfigurationPlatforms) = preSolution
+        Debug|Any CPU = Debug|Any CPU
+        Release|Any CPU = Release|Any CPU
+    EndGlobalSection
+    GlobalSection(ProjectConfigurationPlatforms) = postSolution
+        {44239161-1174-414E-AA8E-F351835792B5}.Debug|Any CPU.ActiveCfg = Debug|AnyCPU
+        {44239161-1174-414E-AA8E-F351835792B5}.Debug|Any CPU.Build.0 = Debug|AnyCPU
+        {44239161-1174-414E-AA8E-F351835792B5}.Release|Any CPU.ActiveCfg = Release|AnyCPU
+        {44239161-1174-414E-AA8E-F351835792B5}.Release|Any CPU.Build.0 = Release|AnyCPU
+    EndGlobalSection
+EndGlobal
