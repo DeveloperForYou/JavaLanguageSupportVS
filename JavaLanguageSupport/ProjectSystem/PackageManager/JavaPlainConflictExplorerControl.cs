@@ -98,6 +98,10 @@ namespace JavaLanguageSupport.ProjectSystem.PackageManager
         // JPM-S2D43A-ORPHAN-UI-20261129
         private readonly Button orphanAuditButton = CreateButton("Analizza JAR orfani");
         private bool orphanAuditRunning;
+        // JPM-S2D43D-ARCHIVE-UI-20261129: separate copy-only archive lifecycle.
+        private readonly Button archiveJournalButton = CreateButton("Archivia journal");
+        private readonly Button archiveVerifyButton = CreateButton("Verifica archivio");
+        private bool archiveRunning;
         private readonly Button crashScanButton = CreateButton("Verifica recovery");
         private int crashScanRevision;
         private JavaPlainResolutionCrashRecovery.Report crashReport;
@@ -300,6 +304,14 @@ namespace JavaLanguageSupport.ProjectSystem.PackageManager
             orphanAuditButton.ToolTip = "Inventario SOLA LETTURA: file JAR fisici in lib/java-packages, " +
                 "riferimenti .javaproj e .classpath nel checkout. Non cancella nulla.";
             resultButtons.Children.Add(orphanAuditButton);
+            archiveJournalButton.Margin = new Thickness(8, 0, 0, 0);
+            archiveJournalButton.ToolTip = "Copia verificata (SHA-256) di un journal chiuso: " +
+                "manifest e backup in archivio isolato. Non sposta originali o JAR.";
+            archiveVerifyButton.Margin = new Thickness(8, 0, 0, 0);
+            archiveVerifyButton.ToolTip = "Verifica gli archivi. Riprende uno staging o " +
+                "ripristina un journal mancante SOLO dopo conferma esplicita.";
+            resultButtons.Children.Add(archiveJournalButton);
+            resultButtons.Children.Add(archiveVerifyButton);
             resultArea.Children.Add(resultButtons);
             Grid.SetRow(previewFrame, 1);
             resultArea.Children.Add(previewFrame);
@@ -366,6 +378,8 @@ namespace JavaLanguageSupport.ProjectSystem.PackageManager
             removalPreviewButton.Click += (s, e) => { _ = VerifyRemovalPreviewAsync(); };
             removalCommitButton.Click += (s, e) => { _ = CommitRemovalAsync(); };
             orphanAuditButton.Click += (s, e) => { _ = RunOrphanAuditAsync(); };
+            archiveJournalButton.Click += (s, e) => { _ = RunArchiveJournalAsync(); };
+            archiveVerifyButton.Click += (s, e) => { _ = RunArchiveVerifyAsync(); };
             crashRecoveryButton.Click += (s, e) => { _ = RecoverCrashAsync(); };
             crashScanButton.Click += (s, e) => {
                 if (validPlain && !string.IsNullOrWhiteSpace(projectFile))
@@ -790,8 +804,27 @@ namespace JavaLanguageSupport.ProjectSystem.PackageManager
             orphanAuditButton.IsEnabled = validPlain && !orphanAuditRunning &&
                 !commitRunning && !mavenPlanRunning && !prepareRunning && !stageRunning &&
                 !crashRecoveryRunning;
+            archiveJournalButton.IsEnabled = validPlain && !archiveRunning &&
+                !orphanAuditRunning && !commitRunning && !mavenPlanRunning &&
+                !prepareRunning && !stageRunning && !crashRecoveryRunning &&
+                (crashReport == null || crashReport.PendingCount == 0);
+            archiveVerifyButton.IsEnabled = validPlain && !archiveRunning &&
+                !orphanAuditRunning && !commitRunning && !mavenPlanRunning &&
+                !prepareRunning && !stageRunning && !crashRecoveryRunning;
             crashScanButton.IsEnabled = validPlain && !crashRecoveryRunning &&
                 !commitRunning && !mavenPlanRunning && !prepareRunning && !stageRunning;
+            if (archiveRunning)
+            {
+                // Archive has the same project mutex as JPM transaction writers.
+                // Disable competing actions in this WPF window while it runs.
+                foreach (Button control in new[] { refreshButton, mavenPlanButton,
+                    recordButton, recordComparisonButton, prepareTransactionButton,
+                    stageJarsButton, commitButton, updatePreviewButton,
+                    updateCommitButton, removalPreviewButton, removalCommitButton,
+                    crashRecoveryButton, crashScanButton, orphanAuditButton,
+                    archiveJournalButton, archiveVerifyButton })
+                    control.IsEnabled = false;
+            }
         }
 
         // JPM-S2D43A-ORPHAN-READONLY-20261129: no filesystem mutation in audit.
@@ -830,6 +863,136 @@ namespace JavaLanguageSupport.ProjectSystem.PackageManager
                 }
             }
             finally { orphanAuditRunning = false; RefreshActions(); }
+        }
+
+        // JPM-S2D43D-ARCHIVE-UI-20261129: two-step confirmation, no implicit writes.
+        private async Task RunArchiveJournalAsync()
+        {
+            if (!archiveJournalButton.IsEnabled || string.IsNullOrWhiteSpace(projectFile)) return;
+            string selected = projectFile;
+            int stamp = Volatile.Read(ref generation);
+            archiveRunning = true;
+            note.Text = "Controllo journal archiviabili (SHA-256)...";
+            RefreshActions();
+            try
+            {
+                var proposal = await Task.Run(() => JavaPlainOrphanJarArchive.InspectCandidate(selected));
+                if (stamp != Volatile.Read(ref generation) ||
+                    !string.Equals(selected, projectFile, StringComparison.OrdinalIgnoreCase)) return;
+                preview.Text = proposal.Details;
+                ShowClasspathComparison(false);
+                previewScroller.ScrollToTop();
+                if (!proposal.Candidate)
+                {
+                    JavaJpmProjectLogger.Info(selected, JavaPlainOrphanJarArchive.Version, proposal.Details);
+                    note.Text = "Nessuna nuova archiviazione necessaria; originali invariati.";
+                    return;
+                }
+                if (MessageBox.Show(proposal.Details +
+                    "\n\nConfermi la creazione della COPIA archivio verificata? " +
+                    "Originali e JAR rimarranno intatti.",
+                    "JPM - Archiviazione non distruttiva", MessageBoxButton.YesNo,
+                    MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes) return;
+                if (stamp != Volatile.Read(ref generation) ||
+                    !string.Equals(selected, projectFile, StringComparison.OrdinalIgnoreCase)) return;
+                var result = await JavaPlainOrphanJarArchive.ArchiveAsync(
+                    selected, proposal.TxName, proposal.ManifestSha);
+                JavaJpmProjectLogger.Info(selected, JavaPlainOrphanJarArchive.Version, result.Details);
+                if (stamp == Volatile.Read(ref generation) &&
+                    string.Equals(selected, projectFile, StringComparison.OrdinalIgnoreCase))
+                {
+                    preview.Text = result.Details;
+                    note.Text = "Archivio SHA-256 completato. Journal attivo e JAR preservati.";
+                }
+            }
+            catch (Exception ex)
+            {
+                JavaJpmProjectLogger.Error(selected, JavaPlainOrphanJarArchive.Version, ex);
+                if (stamp == Volatile.Read(ref generation) &&
+                    string.Equals(selected, projectFile, StringComparison.OrdinalIgnoreCase))
+                    note.Text = "Archiviazione non completata: verificare staging in Output JPM.";
+            }
+            finally { archiveRunning = false; RefreshActions(); }
+        }
+
+        private async Task RunArchiveVerifyAsync()
+        {
+            if (!archiveVerifyButton.IsEnabled || string.IsNullOrWhiteSpace(projectFile)) return;
+            string selected = projectFile;
+            int stamp = Volatile.Read(ref generation);
+            archiveRunning = true;
+            RefreshActions();
+            try
+            {
+                var state = await Task.Run(() => JavaPlainOrphanJarArchive.InspectArchives(selected));
+                if (stamp != Volatile.Read(ref generation) ||
+                    !string.Equals(selected, projectFile, StringComparison.OrdinalIgnoreCase)) return;
+                ShowClasspathComparison(false);
+                preview.Text = state.Details;
+                previewScroller.ScrollToTop();
+                if (state.Complete)
+                    JavaJpmProjectLogger.Info(selected, JavaPlainOrphanJarArchive.Version, state.Details);
+                else
+                    JavaJpmProjectLogger.Warning(selected, JavaPlainOrphanJarArchive.Version, state.Details);
+                if (state.RestorePending == 1 && state.RestorePendingDirectory != null)
+                {
+                    if (MessageBox.Show("Ripristino interrotto: " + state.RestorePendingDirectory +
+                        "Riprendere solo dopo la verifica delle copie SHA-256?",
+                        "JPM - Recupero del ripristino", MessageBoxButton.YesNo,
+                        MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes)
+                    {
+                        if (stamp != Volatile.Read(ref generation) ||
+                            !string.Equals(selected, projectFile, StringComparison.OrdinalIgnoreCase)) return;
+                        var recovered = await JavaPlainOrphanJarArchive.ResumeRestoreAsync(selected);
+                        JavaJpmProjectLogger.Info(selected, JavaPlainOrphanJarArchive.Version, recovered.Details);
+                        preview.Text = recovered.Details;
+                        note.Text = "Ripristino completato senza sovrascritture.";
+                    }
+                }
+                else if (state.Pending == 1 && state.PendingDirectory != null)
+                {
+                    if (MessageBox.Show("Archiviazione interrotta: " + state.PendingDirectory +
+                        "\n\nRiprendere solo dopo nuova verifica SHA-256 della sorgente?",
+                        "JPM - Recupero archivio", MessageBoxButton.YesNo,
+                        MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes)
+                    {
+                        if (stamp != Volatile.Read(ref generation) ||
+                            !string.Equals(selected, projectFile, StringComparison.OrdinalIgnoreCase)) return;
+                        var done = await JavaPlainOrphanJarArchive.ResumeAsync(selected);
+                        JavaJpmProjectLogger.Info(selected, JavaPlainOrphanJarArchive.Version, done.Details);
+                        preview.Text = done.Details;
+                        note.Text = "Recupero archivio completato; file originali invariati.";
+                    }
+                }
+                else if (state.Complete && state.Restorable == 1 &&
+                    state.RestorableDirectory != null)
+                {
+                    if (MessageBox.Show("Journal originale ASSENTE. Copia archivio verificata:\n" +
+                        state.RestorableDirectory + "\n\nRipristinare la directory journal " +
+                        "SOLTANTO se ancora assente? Nessun file esistente verra sovrascritto.",
+                        "JPM - Ripristino journal mancante", MessageBoxButton.YesNo,
+                        MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes)
+                    {
+                        if (stamp != Volatile.Read(ref generation) ||
+                            !string.Equals(selected, projectFile, StringComparison.OrdinalIgnoreCase)) return;
+                        var restored = await JavaPlainOrphanJarArchive.RestoreMissingAsync(selected);
+                        JavaJpmProjectLogger.Info(selected, JavaPlainOrphanJarArchive.Version, restored.Details);
+                        preview.Text = restored.Details;
+                        note.Text = "Journal ripristinato dalla copia; JAR e .javaproj invariati.";
+                    }
+                }
+                else note.Text = state.Complete ?
+                    "Archivi verificati: nessuna scrittura eseguita." :
+                    "Archivio da esaminare: nessuna eliminazione o modifica automatica.";
+            }
+            catch (Exception ex)
+            {
+                JavaJpmProjectLogger.Error(selected, JavaPlainOrphanJarArchive.Version, ex);
+                if (stamp == Volatile.Read(ref generation) &&
+                    string.Equals(selected, projectFile, StringComparison.OrdinalIgnoreCase))
+                    note.Text = "Verifica/ripristino archivio bloccato: consultare Output JPM.";
+            }
+            finally { archiveRunning = false; RefreshActions(); }
         }
 
         private void CancelMavenPlan()
