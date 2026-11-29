@@ -22,6 +22,9 @@ namespace JavaLanguageSupport.ProjectSystem.PackageManager
         internal sealed class Report
         {
             internal int PotentialOrphans;
+            // JPM-S2D43B-JOURNAL-RETENTION-20261129
+            internal int HistoryProtected;
+            internal int HistoryJournals;
             internal int Referenced;
             internal int ClasspathProtected;
             internal int Uncertain;
@@ -139,6 +142,24 @@ namespace JavaLanguageSupport.ProjectSystem.PackageManager
                 problems.Add(journalStatus);
             }
 
+            // S2D.4.3-B: historical DONE/ROLLED_BACK journals pin binaries
+            // even after a commit removes their JavaJarReference.
+            JavaPlainOrphanJarRetention.Report retention = null;
+            try
+            {
+                retention = JavaPlainOrphanJarRetention.Inspect(repo, projectFiles);
+                if (!retention.Complete)
+                {
+                    complete = false;
+                    problems.AddRange(retention.Problems);
+                }
+            }
+            catch (Exception ex) when (Expected(ex))
+            {
+                complete = false;
+                problems.Add("Retention storica non verificabile: " + ex.Message);
+            }
+
             string managed = Path.Combine(root, "lib", "java-packages");
             var jars = new List<string>();
             if (Directory.Exists(Io(managed)))
@@ -149,6 +170,8 @@ namespace JavaLanguageSupport.ProjectSystem.PackageManager
             else problems.Add("Directory lib/java-packages assente: nessun JAR gestito fisico da analizzare.");
 
             int potential = 0, referenced = 0, classpathProtected = 0, uncertain = 0, otherRefs = 0;
+            int historyProtected = 0;
+            long historyBytes = 0;
             long potentialBytes = 0;
             var entries = new List<string>();
             foreach (string jar in jars.OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
@@ -163,10 +186,19 @@ namespace JavaLanguageSupport.ProjectSystem.PackageManager
                     bool otherUsed = users.Any(x => x.Kind == "javaproj" &&
                         !string.Equals(x.Project, selected, StringComparison.OrdinalIgnoreCase));
                     bool classpathUsed = users.Any(x => x.Kind == "classpath");
+                    IList<JavaPlainOrphanJarRetention.Pin> history = null;
+                    bool historicallyPinned = retention != null && retention.TryGet(jar, out history) &&
+                        history.Any(x => string.Equals(x.Sha256, Sha(jar), StringComparison.Ordinal));
                     string status;
                     if (selectedUsed) { status = "RIFERENZIATO"; referenced++; }
                     else if (otherUsed) { status = "ALTRO_PROGETTO"; otherRefs++; }
                     else if (classpathUsed) { status = "CLASSPATH_DA_VERIFICARE"; classpathProtected++; }
+                    else if (historicallyPinned)
+                    {
+                        status = "PROTETTO_JOURNAL";
+                        historyProtected++;
+                        historyBytes += new FileInfo(Io(jar)).Length;
+                    }
                     else if (!complete) { status = "INCERTO"; uncertain++; }
                     else { status = "ORFANO_POTENZIALE"; potential++; }
                     if (!selectedUsed)
@@ -181,6 +213,11 @@ namespace JavaLanguageSupport.ProjectSystem.PackageManager
                             StringComparer.OrdinalIgnoreCase).Take(8))
                             desc.Append("\n      usato da ").Append(user.Kind).Append(": ")
                                 .Append(Relative(repo, user.Project));
+                        if (historicallyPinned && history != null)
+                            foreach (var pin in history.Take(6))
+                                desc.Append("\n      retention: ").Append(pin.Version).Append(" ")
+                                    .Append(pin.State).Append(" -> ")
+                                    .Append(Relative(repo, pin.Journal));
                         entries.Add(desc.ToString());
                     }
                 }
@@ -202,7 +239,8 @@ namespace JavaLanguageSupport.ProjectSystem.PackageManager
             }
 
             var output = new StringBuilder();
-            output.AppendLine(Version + " | INVENTARIO JAR ORFANI (SOLA LETTURA)");
+            output.AppendLine(JavaPlainOrphanJarRetention.Version +
+                " | INVENTARIO JAR ORFANI E PROTEZIONI STORICHE (SOLA LETTURA)");
             output.AppendLine("Progetto: " + selected);
             output.AppendLine("Checkout controllato: " + repo);
             output.AppendLine("Limite: solo *.javaproj e .classpath nel checkout; " +
@@ -212,6 +250,12 @@ namespace JavaLanguageSupport.ProjectSystem.PackageManager
             output.AppendLine("JAR referenziati dal progetto selezionato: " + referenced + ".");
             output.AppendLine("JAR utilizzati da altri .javaproj: " + otherRefs + ".");
             output.AppendLine("JAR protetti da .classpath: " + classpathProtected + ".");
+            output.AppendLine("Journal storici esaminati: " + (retention == null ? 0 : retention.Journals) +
+                " (DONE: " + (retention == null ? 0 : retention.Done) +
+                "; ROLLED_BACK: " + (retention == null ? 0 : retention.RolledBack) +
+                "; PENDENTI: " + (retention == null ? 0 : retention.Pending) + ").");
+            output.AppendLine("JAR protetti da retention storica: " + historyProtected +
+                " (" + historyBytes + " byte).");
             output.AppendLine("Orfani POTENZIALI: " + potential + " (" + potentialBytes + " byte)." );
             output.AppendLine("JAR incerti: " + uncertain + ".");
             output.AppendLine("Scansione riferimenti: " + (complete ? "COMPLETA NELL'AMBITO DICHIARATO" :
@@ -233,9 +277,14 @@ namespace JavaLanguageSupport.ProjectSystem.PackageManager
             output.AppendLine();
             output.AppendLine("NESSUNA ELIMINAZIONE AUTORIZZATA. Nessun .javaproj, JAR, " +
                 ".classpath, progetto Maven/Gradle o workspace JDT LS modificato.");
-            output.AppendLine("JAR recuperabili dai backup/journal potrebbero essere ancora necessari " +
-                "per ripristini storici. Verificare la retention prima di una futura pulizia.");
-            return new Report { PotentialOrphans = potential, Referenced = referenced,
+            output.AppendLine("JPM-S2D.4.3-B: i JAR dei journal DONE e ROLLED_BACK sono " +
+                "protetti storicamente. Nessuna scadenza automatica o eliminazione.");
+            output.AppendLine("Una futura pulizia fisica richiedera nuova verifica integrita, " +
+                "policy di retention esplicita, backup e conferma dell'utente.");
+            return new Report { PotentialOrphans = potential,
+                HistoryProtected = historyProtected,
+                HistoryJournals = retention == null ? 0 : retention.Journals,
+                Referenced = referenced,
                 OtherProjectReferences = otherRefs, ClasspathProtected = classpathProtected,
                 Uncertain = uncertain, Complete = complete, Details = output.ToString().TrimEnd() };
         }
