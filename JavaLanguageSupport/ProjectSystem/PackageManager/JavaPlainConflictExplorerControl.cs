@@ -279,7 +279,7 @@ namespace JavaLanguageSupport.ProjectSystem.PackageManager
                 "La vecchia versione del JAR resta intatta.";
             resultButtons.Children.Add(updateCommitButton);
             removalPreviewButton.Margin = new Thickness(8, 0, 0, 0);
-            removalPreviewButton.ToolTip = "Anteprima SHA-256: un solo JAR transitivo non piu richiesto.";
+            removalPreviewButton.ToolTip = "Verifica SHA-256: 1 rimozione con commit; 2+ rimozioni solo anteprima sicura (S2D.4.2.2-A).";
             resultButtons.Children.Add(removalPreviewButton);
             removalCommitButton.Margin = new Thickness(8, 0, 0, 0);
             removalCommitButton.ToolTip = "Conferma e rimuove SOLO il riferimento dal .javaproj; " +
@@ -752,11 +752,14 @@ namespace JavaLanguageSupport.ProjectSystem.PackageManager
                 !removalPreviewRunning && !commitRunning && !mavenPlanRunning &&
                 !prepareRunning && !stageRunning &&
                 lastMavenPlan != null && preparedValidation != null && stagedJars != null &&
-                !stagedJars.NothingToStage && lastMavenPlan.Removed == 1 &&
+                !stagedJars.NothingToStage && lastMavenPlan.Removed >= 1 &&
                 lastMavenPlan.Added == 0 && lastMavenPlan.Updated == 0 &&
                 lastMavenPlan.Unverified == 0 && !lastMavenPlan.HasOverride &&
                 !crashRecoveryRunning && (crashReport == null || crashReport.PendingCount == 0);
+            // JPM-S2D422A-MULTI-REMOVAL-COMMIT-OFF-20261126:
+            // Never enable the S2D.4.2.1 single-JAR journal for 2+ removals.
             removalCommitButton.IsEnabled = removalPreviewButton.IsEnabled &&
+                lastMavenPlan.Removed == 1 &&
                 ReferenceEquals(removalVerifiedPlan, lastMavenPlan) &&
                 ReferenceEquals(removalVerifiedValidation, preparedValidation) &&
                 ReferenceEquals(removalVerifiedStage, stagedJars) &&
@@ -1119,6 +1122,26 @@ namespace JavaLanguageSupport.ProjectSystem.PackageManager
             note.Text = "Verifica rimozione in sola lettura (SHA-256)...";
             try
             {
+                // JPM-S2D422A-MULTI-REMOVAL-PREVIEW-20261126
+                // Multi preview is read-only. DO NOT mark the old single-JAR
+                // preview as verified or activate Applica rimozione.
+                if (plan.Removed > 1)
+                {
+                    var multi = await Task.Run(() =>
+                        JavaPlainResolutionMultiRemovalPreview.Inspect(selected, plan, prior, stage));
+                    if (stamp != Volatile.Read(ref generation) ||
+                        !string.Equals(selected, projectFile, StringComparison.OrdinalIgnoreCase) ||
+                        !ReferenceEquals(plan, lastMavenPlan) ||
+                        !ReferenceEquals(prior, preparedValidation) ||
+                        !ReferenceEquals(stage, stagedJars)) return;
+                    preview.Text = multi.Details + "\n\n" + plan.ComparisonDetails;
+                    ShowClasspathComparison(false);
+                    previewScroller.ScrollToTop();
+                    note.Text = "Anteprima multipla verificata (sola lettura). Commit multiplo NON abilitato.";
+                    JavaJpmProjectLogger.Info(selected,
+                        JavaPlainResolutionMultiRemovalPreview.Version, multi.Details);
+                    return;
+                }
                 var report = await Task.Run(() =>
                     JavaPlainResolutionRemovalCommit.Inspect(selected, plan, prior, stage));
                 if (stamp != Volatile.Read(ref generation) ||

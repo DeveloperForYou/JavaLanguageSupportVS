@@ -98,11 +98,13 @@ try {
             // independent S2D.4.2.1 removal verification. No writes to the
             // Plain project, classpath, JAR binaries, or JDT LS are authorized.
             // Every other preflight blocker (unverified jars/conflicts) fails closed.
-            bool removalOnlyStaging = original.Removed == 1 &&
+            // JPM-S2D422A-MULTI-REMOVAL-STAGING-20261126
+            // Only temporary Maven staging; no authorization to commit.
+            bool removalOnlyStaging = original.Removed >= 1 &&
                 original.Added == 0 && original.Updated == 0 &&
                 original.Unverified == 0 && !original.HasOverride &&
                 current.BlockingIssueCount == 1 && prior.BlockingIssueCount == 1 &&
-                original.ClasspathDiffs.Count(x => x.Status == "Rimosso") == 1 &&
+                original.ClasspathDiffs.Count(x => x.Status == "Rimosso") == original.Removed &&
                 original.ClasspathDiffs.All(x => x.Status == "Rimosso" ||
                     x.Status == "Invariato");
             if (current.BlockingIssueCount != 0 && !removalOnlyStaging)
