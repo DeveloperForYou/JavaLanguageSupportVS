@@ -209,12 +209,17 @@ namespace JavaLanguageSupport.ProjectSystem.PackageManager
                     {
                         Snapshot entry = VerifyArchive(project, dir, true);
                         archived++;
-                        if (!Directory.Exists(Io(entry.Source)))
+                        string retired = RetiredDirectory(project, entry.TxName);
+                        if (!Directory.Exists(Io(entry.Source)) &&
+                            !Directory.Exists(Io(retired)))
                         {
                             restorable++;
                             restorableDir = dir;
                             sb.AppendLine("  [COPIA_RIPRISTINABILE] " + dir);
                         }
+                        else if (Directory.Exists(Io(retired)))
+                            sb.AppendLine("  [ARCHIVIO_RITIRATO] " + dir +
+                                " | originali nell'area retention; " + entry.Pins.Count + " pin SHA-256");
                         else
                             sb.AppendLine("  [ARCHIVIO_VERIFICATO] " + dir +
                                 " | " + entry.Pins.Count + " pin SHA-256");
@@ -359,6 +364,217 @@ namespace JavaLanguageSupport.ProjectSystem.PackageManager
             return new Result { Directory = snapshot.Source,
                 Details = Version + " | RIPRISTINO INTERROTTO RIPRESO; journal originale " +
                     "ricostruito senza sovrascritture: " + snapshot.Source };
+        }
+
+        // JPM-S2D43E-ATOMIC-RETIREMENT-20261129
+        // The three original transaction files move TOGETHER with one same-volume
+        // directory rename. The previously verified D copy remains immutable.
+        // Retention B must scan the retired root before this feature is enabled.
+        internal const string RetirementVersion = "JPM-S2D.4.3-E";
+        private const string RetiredRoot = "plain-resolution-retired";
+
+        internal sealed class RetirementReview
+        {
+            internal bool Candidate;
+            internal string TxName;
+            internal string ConfirmationSha;
+            internal string Details;
+        }
+
+        private static string RetiredDirectory(string project, string txName)
+        {
+            return Path.Combine(Path.GetDirectoryName(project), ".java-vs", RetiredRoot, txName);
+        }
+
+        private static void RequireStableArchives(string project)
+        {
+            var status = InspectArchives(project);
+            if (!status.Complete || status.Pending != 0 || status.RestorePending != 0 ||
+                status.Restorable != 0)
+                throw new IOException("Archivi incompleti / recupero pendente: usare Verifica archivio prima di spostare un journal.\n" +
+                    status.Details);
+            if (JavaPlainResolutionCrashRecovery.Inspect(project).PendingCount != 0)
+                throw new IOException("Commit interrotto: utilizzare Recupera interrotto.");
+            // The global checkout may contain unrelated 4-line legacy journals.
+            // The local project MUST be fully verified; no global cleanup is authorized.
+            string root = Path.GetDirectoryName(project);
+            var retention = JavaPlainOrphanJarRetention.Inspect(root, new[] { project });
+            if (!retention.Complete || retention.Pending != 0)
+                throw new IOException("Retention del progetto incompleta; spostamento non autorizzato.");
+        }
+
+        private static Snapshot GetRetirementCandidate(string project, string txName)
+        {
+            if (!ValidName(txName)) throw new InvalidDataException("Identificativo transazione non valido.");
+            Snapshot snapshot = FindCandidate(project, txName);
+            if (snapshot == null || !Directory.Exists(Io(snapshot.Destination))) return null;
+            // D verifies the archive manifest, BOTH originals, all SHA and all pins.
+            Snapshot archived = VerifyArchive(project, snapshot.Destination, false);
+            EnsureKnownFiles(snapshot.Source, Payload); // no hidden pending files moved.
+            if (ShaText(Manifest(snapshot)) != Sha(Path.Combine(snapshot.Destination, ManifestName)) ||
+                archived.Pins.Count != snapshot.Pins.Count)
+                throw new IOException("Il manifest verificato non corrisponde al candidato corrente.");
+            string retired = RetiredDirectory(project, txName);
+            if (Directory.Exists(Io(retired)) || File.Exists(Io(retired)))
+                throw new IOException("La transazione compare gia nell'area ritirata: " + retired);
+            return snapshot;
+        }
+
+        internal static RetirementReview InspectRetirement(string projectFile)
+        {
+            string project = ValidateProject(projectFile);
+            RequireStableArchives(project);
+            string root = Path.GetDirectoryName(project);
+            string activeRoot = Path.Combine(root, ".java-vs", ActiveRoot);
+            if (!Directory.Exists(Io(activeRoot)))
+                return new RetirementReview { Details = RetirementVersion +
+                    " | Nessun journal attivo presente. Nessuno spostamento." };
+            EnsureSafe(root, activeRoot);
+            foreach (string dir in Directories(activeRoot))
+            {
+                string name = Path.GetFileName(dir);
+                if (!ValidName(name))
+                    throw new InvalidDataException("Transazione con nome inatteso: " + dir);
+                if (!Directory.Exists(Io(Path.Combine(root, ".java-vs", ArchiveRoot, name))))
+                    continue; // Only copies made and verified by D may be retired.
+                Snapshot snapshot = GetRetirementCandidate(project, name);
+                if (snapshot == null) continue;
+                string marker = ShaText(Manifest(snapshot));
+                return new RetirementReview { Candidate = true, TxName = name,
+                    ConfirmationSha = marker,
+                    Details = RetirementVersion + " | ANTEPRIMA SPOSTAMENTO ATOMICO\n" +
+                        "Progetto: " + project + "\nJournal: " + snapshot.Source +
+                        "\nDestinazione: " + RetiredDirectory(project, name) +
+                        "\nArchivio verificato: " + snapshot.Destination +
+                        "\nPin JAR invariati: " + snapshot.Pins.Count +
+                        "; stato: " + snapshot.State + "\n" +
+                        "Una sola Directory.Move sullo stesso volume: nessun JAR o .javaproj modificato.\n" +
+                        "Il parser retention include l'area ritirata. Reverse disponibile con Riattiva journal.\n" +
+                        "I journal legacy di altri progetti NON autorizzano la pulizia globale." };
+            }
+            return new RetirementReview { Details = RetirementVersion +
+                " | Nessun journal archiviato da ritirare. Originali e archivi invariati." };
+        }
+
+        internal static async Task<Result> RetireAsync(string projectFile,
+            string confirmedTxName, string confirmedSha)
+        {
+            await Gate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                return await Task.Run(() => UnderMutex(projectFile,
+                    () => RetireLocked(projectFile, confirmedTxName, confirmedSha)))
+                    .ConfigureAwait(false);
+            }
+            finally { Gate.Release(); }
+        }
+
+        private static Result RetireLocked(string projectFile, string confirmedTxName,
+            string confirmedSha)
+        {
+            string project = ValidateProject(projectFile);
+            if (!ValidName(confirmedTxName) || !ValidHash(confirmedSha))
+                throw new InvalidDataException("Conferma spostamento non valida.");
+            RequireStableArchives(project);
+            Snapshot snap = GetRetirementCandidate(project, confirmedTxName);
+            if (snap == null || ShaText(Manifest(snap)) != confirmedSha)
+                throw new IOException("Contenuto cambiato dopo l'anteprima: nessuno spostamento.");
+            string root = Path.GetDirectoryName(project);
+            string retiredRoot = Path.Combine(root, ".java-vs", RetiredRoot);
+            EnsureSafe(root, Path.Combine(root, ".java-vs"));
+            if (Directory.Exists(Io(retiredRoot))) EnsureSafe(root, retiredRoot);
+            else Directory.CreateDirectory(Io(retiredRoot));
+            EnsureSafe(root, retiredRoot);
+            string destination = RetiredDirectory(project, confirmedTxName);
+            if (Directory.Exists(Io(destination)) || File.Exists(Io(destination)))
+                throw new IOException("Destinazione occupata; nessun overwrite: " + destination);
+            // Revalidate after directory creation and just before atomic move.
+            CheckSourceUnchanged(snap);
+            VerifyArchive(project, snap.Destination, false);
+            // Single metadata rename is the durability boundary. A crash either
+            // leaves the source active OR the source under the retired root.
+            Directory.Move(Io(snap.Source), Io(destination));
+            return new Result { Directory = destination,
+                Details = RetirementVersion + " | JOURNAL SPOSTATO ATOMICAMENTE\n" +
+                    "Da: " + snap.Source + "\nA: " + destination +
+                    "\nArchivio D SHA-256 conservato: " + snap.Destination +
+                    "\nJAR e .javaproj: INVARIATI. Pin ancora visibili alla retention.\n" +
+                    "Verifica archivio: atteso ARCHIVIO_RITIRATO. " +
+                    "Riattiva journal permette il movimento inverso." };
+        }
+
+        internal static RetirementReview InspectReactivation(string projectFile)
+        {
+            string project = ValidateProject(projectFile);
+            RequireStableArchives(project);
+            string root = Path.GetDirectoryName(project);
+            string retiredRoot = Path.Combine(root, ".java-vs", RetiredRoot);
+            if (!Directory.Exists(Io(retiredRoot)))
+                return new RetirementReview { Details = RetirementVersion +
+                    " | Nessun journal ritirato da riattivare." };
+            EnsureSafe(root, retiredRoot);
+            foreach (string dir in Directories(retiredRoot))
+            {
+                string name = Path.GetFileName(dir);
+                if (!ValidName(name))
+                    throw new InvalidDataException("Directory ritirata sconosciuta: " + dir);
+                string archive = Path.Combine(root, ".java-vs", ArchiveRoot, name);
+                Snapshot snapshot = VerifyArchive(project, archive, true);
+                if (Directory.Exists(Io(snapshot.Source)) || File.Exists(Io(snapshot.Source)))
+                    throw new IOException("Journal attivo gia presente; impossibile riattivare " + name);
+                if (!string.Equals(dir, RetiredDirectory(project, name),
+                    StringComparison.OrdinalIgnoreCase))
+                    throw new IOException("Percorso ritirato non attendibile.");
+                return new RetirementReview { Candidate = true, TxName = name,
+                    ConfirmationSha = Sha(Path.Combine(archive, ManifestName)),
+                    Details = RetirementVersion + " | ANTEPRIMA RIATTIVAZIONE\n" +
+                        "Da: " + dir + "\nA: " + snapshot.Source +
+                        "\nCopia SHA-256: " + archive +
+                        "\nNessun file sovrascritto; nessun JAR o progetto modificato." };
+            }
+            return new RetirementReview { Details = RetirementVersion +
+                " | Nessun journal ritirato presente." };
+        }
+
+        internal static async Task<Result> ReactivateAsync(string projectFile,
+            string confirmedTxName, string confirmedSha)
+        {
+            await Gate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                return await Task.Run(() => UnderMutex(projectFile,
+                    () => ReactivateLocked(projectFile, confirmedTxName, confirmedSha)))
+                    .ConfigureAwait(false);
+            }
+            finally { Gate.Release(); }
+        }
+
+        private static Result ReactivateLocked(string projectFile, string confirmedTxName,
+            string confirmedSha)
+        {
+            string project = ValidateProject(projectFile);
+            if (!ValidName(confirmedTxName) || !ValidHash(confirmedSha))
+                throw new InvalidDataException("Conferma riattivazione non valida.");
+            RequireStableArchives(project);
+            string root = Path.GetDirectoryName(project);
+            string archive = Path.Combine(root, ".java-vs", ArchiveRoot, confirmedTxName);
+            string retired = RetiredDirectory(project, confirmedTxName);
+            Snapshot snapshot = VerifyArchive(project, archive, true);
+            if (!Directory.Exists(Io(retired)) ||
+                Directory.Exists(Io(snapshot.Source)) || File.Exists(Io(snapshot.Source)) ||
+                Sha(Path.Combine(archive, ManifestName)) != confirmedSha)
+                throw new IOException("Stato/manifest cambiato dopo la conferma: nessuna modifica.");
+            string activeRoot = Path.Combine(root, ".java-vs", ActiveRoot);
+            if (Directory.Exists(Io(activeRoot))) EnsureSafe(root, activeRoot);
+            else Directory.CreateDirectory(Io(activeRoot));
+            EnsureSafe(root, activeRoot);
+            VerifyArchive(project, archive, true);
+            Directory.Move(Io(retired), Io(snapshot.Source));
+            return new Result { Directory = snapshot.Source,
+                Details = RetirementVersion + " | JOURNAL RIATTIVATO ATOMICAMENTE\n" +
+                    "Directory originale: " + snapshot.Source +
+                    "\nArchivio copia D preservato; JAR e .javaproj invariati.\n" +
+                    "Verifica archivio: atteso ARCHIVIO_VERIFICATO." };
         }
 
         private static Snapshot FindCandidate(string project, string requestedTx = null)
@@ -539,15 +755,22 @@ namespace JavaLanguageSupport.ProjectSystem.PackageManager
                 result.Pins.Add(new Pin { Jar = jar, Sha = digest });
             }
             VerifyJournalAgainstSnapshot(result, archive);
-            if (!allowMissingOriginal && !Directory.Exists(Io(result.Source)))
+            string retired = RetiredDirectory(project, name);
+            bool activePresent = Directory.Exists(Io(result.Source));
+            bool retiredPresent = Directory.Exists(Io(retired));
+            if (activePresent && retiredPresent)
+                throw new InvalidDataException("Journal duplicato: presente sia attivo che ritirato.");
+            if (!allowMissingOriginal && !activePresent && !retiredPresent)
                 throw new IOException("Journal originale mancante: usare Ripristina da archivio.");
-            if (Directory.Exists(Io(result.Source)))
+            string originalDir = activePresent ? result.Source : retiredPresent ? retired : null;
+            if (originalDir != null)
             {
-                EnsureSafe(root, result.Source);
+                EnsureSafe(root, originalDir);
+                EnsureKnownFiles(originalDir, Payload);
                 foreach (string file in Payload)
-                    if (!File.Exists(Io(Path.Combine(result.Source, file))) ||
-                        Sha(Path.Combine(result.Source, file)) != result.Hashes[file])
-                        throw new IOException("Originale diverso dall'archivio: " + file);
+                    if (!File.Exists(Io(Path.Combine(originalDir, file))) ||
+                        Sha(Path.Combine(originalDir, file)) != result.Hashes[file])
+                        throw new IOException("Originale/ritirato diverso dall'archivio: " + file);
             }
             return result;
         }

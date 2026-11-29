@@ -102,6 +102,9 @@ namespace JavaLanguageSupport.ProjectSystem.PackageManager
         private readonly Button archiveJournalButton = CreateButton("Archivia journal");
         private readonly Button archiveVerifyButton = CreateButton("Verifica archivio");
         private bool archiveRunning;
+        // JPM-S2D43E-UI-ATOMIC-RETIREMENT-20261129
+        private readonly Button retireJournalButton = CreateButton("Sposta journal");
+        private readonly Button reactivateJournalButton = CreateButton("Riattiva journal");
         private readonly Button crashScanButton = CreateButton("Verifica recovery");
         private int crashScanRevision;
         private JavaPlainResolutionCrashRecovery.Report crashReport;
@@ -312,6 +315,14 @@ namespace JavaLanguageSupport.ProjectSystem.PackageManager
                 "ripristina un journal mancante SOLO dopo conferma esplicita.";
             resultButtons.Children.Add(archiveJournalButton);
             resultButtons.Children.Add(archiveVerifyButton);
+            retireJournalButton.Margin = new Thickness(8, 0, 0, 0);
+            retireJournalButton.ToolTip = "Solo journal gia archiviati con D: sposta la directory " +
+                "chiusa nell'area di retention con rename atomico. Nessun JAR eliminato.";
+            reactivateJournalButton.Margin = new Thickness(8, 0, 0, 0);
+            reactivateJournalButton.ToolTip = "Riporta un journal ritirato nell'area attiva con " +
+                "verifiche SHA-256 e nessuna sovrascrittura.";
+            resultButtons.Children.Add(retireJournalButton);
+            resultButtons.Children.Add(reactivateJournalButton);
             resultArea.Children.Add(resultButtons);
             Grid.SetRow(previewFrame, 1);
             resultArea.Children.Add(previewFrame);
@@ -380,6 +391,8 @@ namespace JavaLanguageSupport.ProjectSystem.PackageManager
             orphanAuditButton.Click += (s, e) => { _ = RunOrphanAuditAsync(); };
             archiveJournalButton.Click += (s, e) => { _ = RunArchiveJournalAsync(); };
             archiveVerifyButton.Click += (s, e) => { _ = RunArchiveVerifyAsync(); };
+            retireJournalButton.Click += (s, e) => { _ = RunJournalRetirementAsync(false); };
+            reactivateJournalButton.Click += (s, e) => { _ = RunJournalRetirementAsync(true); };
             crashRecoveryButton.Click += (s, e) => { _ = RecoverCrashAsync(); };
             crashScanButton.Click += (s, e) => {
                 if (validPlain && !string.IsNullOrWhiteSpace(projectFile))
@@ -811,6 +824,10 @@ namespace JavaLanguageSupport.ProjectSystem.PackageManager
             archiveVerifyButton.IsEnabled = validPlain && !archiveRunning &&
                 !orphanAuditRunning && !commitRunning && !mavenPlanRunning &&
                 !prepareRunning && !stageRunning && !crashRecoveryRunning;
+            retireJournalButton.IsEnabled = archiveVerifyButton.IsEnabled &&
+                (crashReport == null || crashReport.PendingCount == 0);
+            reactivateJournalButton.IsEnabled = archiveVerifyButton.IsEnabled &&
+                (crashReport == null || crashReport.PendingCount == 0);
             crashScanButton.IsEnabled = validPlain && !crashRecoveryRunning &&
                 !commitRunning && !mavenPlanRunning && !prepareRunning && !stageRunning;
             if (archiveRunning)
@@ -822,7 +839,8 @@ namespace JavaLanguageSupport.ProjectSystem.PackageManager
                     stageJarsButton, commitButton, updatePreviewButton,
                     updateCommitButton, removalPreviewButton, removalCommitButton,
                     crashRecoveryButton, crashScanButton, orphanAuditButton,
-                    archiveJournalButton, archiveVerifyButton })
+                    archiveJournalButton, archiveVerifyButton,
+                    retireJournalButton, reactivateJournalButton })
                     control.IsEnabled = false;
             }
         }
@@ -991,6 +1009,67 @@ namespace JavaLanguageSupport.ProjectSystem.PackageManager
                 if (stamp == Volatile.Read(ref generation) &&
                     string.Equals(selected, projectFile, StringComparison.OrdinalIgnoreCase))
                     note.Text = "Verifica/ripristino archivio bloccato: consultare Output JPM.";
+            }
+            finally { archiveRunning = false; RefreshActions(); }
+        }
+
+        // JPM-S2D43E-UI-ATOMIC-RETIREMENT-20261129
+        private async Task RunJournalRetirementAsync(bool reactivate)
+        {
+            Button action = reactivate ? reactivateJournalButton : retireJournalButton;
+            if (!action.IsEnabled || string.IsNullOrWhiteSpace(projectFile)) return;
+            string selected = projectFile;
+            int stamp = Volatile.Read(ref generation);
+            archiveRunning = true;
+            RefreshActions();
+            try
+            {
+                var proposal = await Task.Run(() => reactivate ?
+                    JavaPlainOrphanJarArchive.InspectReactivation(selected) :
+                    JavaPlainOrphanJarArchive.InspectRetirement(selected));
+                if (stamp != Volatile.Read(ref generation) ||
+                    !string.Equals(selected, projectFile, StringComparison.OrdinalIgnoreCase)) return;
+                ShowClasspathComparison(false);
+                preview.Text = proposal.Details;
+                previewScroller.ScrollToTop();
+                if (!proposal.Candidate)
+                {
+                    note.Text = "Nessuna transazione idonea; nessuna modifica.";
+                    JavaJpmProjectLogger.Info(selected,
+                        JavaPlainOrphanJarArchive.RetirementVersion, proposal.Details);
+                    return;
+                }
+                if (MessageBox.Show(proposal.Details +
+                    "\n\nConfermi lo SPOSTAMENTO ATOMICO della directory journal? " +
+                    "Archivio SHA-256, .javaproj e JAR rimarranno intatti.",
+                    reactivate ? "JPM - Riattiva journal" : "JPM - Ritira journal archiviato",
+                    MessageBoxButton.YesNo, MessageBoxImage.Warning,
+                    MessageBoxResult.No) != MessageBoxResult.Yes) return;
+                if (stamp != Volatile.Read(ref generation) ||
+                    !string.Equals(selected, projectFile, StringComparison.OrdinalIgnoreCase)) return;
+                var result = reactivate ?
+                    await JavaPlainOrphanJarArchive.ReactivateAsync(selected,
+                        proposal.TxName, proposal.ConfirmationSha) :
+                    await JavaPlainOrphanJarArchive.RetireAsync(selected,
+                        proposal.TxName, proposal.ConfirmationSha);
+                JavaJpmProjectLogger.Info(selected,
+                    JavaPlainOrphanJarArchive.RetirementVersion, result.Details);
+                if (stamp == Volatile.Read(ref generation) &&
+                    string.Equals(selected, projectFile, StringComparison.OrdinalIgnoreCase))
+                {
+                    preview.Text = result.Details;
+                    note.Text = reactivate ?
+                        "Journal riattivato. Eseguire Verifica archivio." :
+                        "Journal ritirato. Retention preservata: eseguire Verifica archivio.";
+                }
+            }
+            catch (Exception ex)
+            {
+                JavaJpmProjectLogger.Error(selected,
+                    JavaPlainOrphanJarArchive.RetirementVersion, ex);
+                if (stamp == Volatile.Read(ref generation) &&
+                    string.Equals(selected, projectFile, StringComparison.OrdinalIgnoreCase))
+                    note.Text = "Spostamento journal bloccato. Consultare Output JPM.";
             }
             finally { archiveRunning = false; RefreshActions(); }
         }

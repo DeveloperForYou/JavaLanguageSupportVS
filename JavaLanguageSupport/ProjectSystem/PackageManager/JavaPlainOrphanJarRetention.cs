@@ -70,7 +70,14 @@ namespace JavaLanguageSupport.ProjectSystem.PackageManager
             foreach (string folder in projects.Select(Path.GetDirectoryName)
                 .Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
             {
-                string txRoot = Path.Combine(folder, ".java-vs", RootName);
+                // JPM-S2D43E-ATOMIC-RETIREMENT-20261129:
+                // Completed journals may reside in either active OR retired area.
+                // The same tx identity cannot exist in both places.
+                var seenTx = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (string txRoot in new[] {
+                    Path.Combine(folder, ".java-vs", RootName),
+                    Path.Combine(folder, ".java-vs", "plain-resolution-retired") })
+                {
                 try
                 {
                     if (!IsBelowOrEqual(root, txRoot))
@@ -90,6 +97,8 @@ namespace JavaLanguageSupport.ProjectSystem.PackageManager
                         {
                             if (!ValidTxName(Path.GetFileName(dir)))
                                 throw new InvalidDataException("Cartella journal inattesa: " + dir);
+                                if (!seenTx.Add(Path.GetFileName(dir)))
+                                throw new InvalidDataException("Journal duplicato tra area attiva e ritirata: " + dir);
                             EnsureNoReparse(root, dir);
                             var evidence = ReadJournal(dir, folder, known);
                             if (!string.IsNullOrEmpty(evidence.Warning))
@@ -126,6 +135,7 @@ namespace JavaLanguageSupport.ProjectSystem.PackageManager
                 catch (Exception ex) when (Expected(ex))
                 {
                     problems.Add("Retention incompleta per " + txRoot + ": " + ex.Message);
+                }
                 }
             }
             // All recorded JARs present on disk must still match their journal

@@ -105,13 +105,17 @@ namespace JavaLanguageSupport.ProjectSystem.PackageManager
                 // A verified, closed journal with all binaries still referenced
                 // is a PRE-candidate for future lossless archival only. Never
                 // archive here. A safe archive must preserve pin visibility.
-                bool historicalKeep = !safeLocal || !allPresent || unreferencedHere != 0 ||
+                // JPM-S2D43E-ATOMIC-RETIREMENT-20261129: retired journals still pin JARs.
+                bool retired = pins.Any(x => IsWithin(
+                    Path.Combine(folder, ".java-vs", "plain-resolution-retired"), x.Journal));
+                bool historicalKeep = retired || !safeLocal || !allPresent ||
+                    unreferencedHere != 0 ||
                     pins.Any(x => x.State != "DONE" && x.State != "ROLLED_BACK");
                 string decision;
                 if (historicalKeep)
                 {
                     keep++;
-                    decision = "CONSERVARE_JOURNAL";
+                    decision = retired ? "ARCHIVIATO_PROTETTO" : "CONSERVARE_JOURNAL";
                 }
                 else
                 {
