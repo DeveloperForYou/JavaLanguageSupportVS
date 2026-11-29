@@ -160,6 +160,26 @@ namespace JavaLanguageSupport.ProjectSystem.PackageManager
                 problems.Add("Retention storica non verificabile: " + ex.Message);
             }
 
+            // JPM-S2D43C-POLICY-PREVIEW-20261129
+            // Separate local history from incomplete journals in sibling projects.
+            // Do not weaken the global fail-closed audit or permit cleanup.
+            JavaPlainOrphanJarRetentionPolicy.Review retentionPolicy = null;
+            try
+            {
+                retentionPolicy = JavaPlainOrphanJarRetentionPolicy.Inspect(
+                    repo, selected, retention, references.Keys);
+                if (!retentionPolicy.LocalComplete)
+                {
+                    complete = false;
+                    problems.Add("La policy locale di retention richiede revisione.");
+                }
+            }
+            catch (Exception ex) when (ex is InvalidDataException || Expected(ex))
+            {
+                complete = false;
+                problems.Add("Policy locale non verificabile: " + ex.Message);
+            }
+
             string managed = Path.Combine(root, "lib", "java-packages");
             var jars = new List<string>();
             if (Directory.Exists(Io(managed)))
@@ -261,6 +281,11 @@ namespace JavaLanguageSupport.ProjectSystem.PackageManager
             output.AppendLine("Scansione riferimenti: " + (complete ? "COMPLETA NELL'AMBITO DICHIARATO" :
                 "INCOMPLETA: nessuna candidatura attendibile") + ".");
             output.AppendLine(journalStatus);
+            if (retentionPolicy != null)
+            {
+                output.AppendLine();
+                output.AppendLine(retentionPolicy.Details);
+            }
             if (entries.Count > 0)
             {
                 output.AppendLine();
